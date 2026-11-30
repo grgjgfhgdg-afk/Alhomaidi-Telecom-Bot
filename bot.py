@@ -5,8 +5,27 @@ import threading
 import requests
 import telebot
 from telebot import types
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
-# جلب البيانات السرية من إعدادات Render (Environment Variables)
+# --- خادم ويب مصغر لإبقاء الخدمة المجانية في Render نشطة ---
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is running!")
+
+    def log_message(self, format, *args):
+        pass
+
+def start_web_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
+
+threading.Thread(target=start_web_server, daemon=True).start()
+# -----------------------------------------------------------
+
+# جلب البيانات السرية من إعدادات Render
 BOT_TOKEN = os.environ.get('BOT_TOKEN')
 MEGA_USERNAME = os.environ.get('MEGA_USERNAME')
 MEGA_API_KEY = os.environ.get('MEGA_API_KEY')
@@ -99,7 +118,6 @@ def fetch_mega_services():
 
 fetch_mega_services()
 
-# بناء قائمة الأقسام مع تعدد الصفحات
 def build_sections_markup(page=0):
     markup = types.InlineKeyboardMarkup(row_width=1)
     if not sections_data:
@@ -255,16 +273,3 @@ def ask_quantity(message, srv, param_key):
         f"💡 السعر: `{sell_unit}$` للوحدة.",
         parse_mode="Markdown"
     )
-    bot.register_next_step_handler(msg, validate_qty_and_run, srv, param_key, target_val)
-
-def validate_qty_and_run(message, srv, param_key, target_val):
-    try:
-        qty = int(message.text.strip())
-        min_q = int(srv.get("min_quantity", 1))
-        max_q = int(srv.get("max_quantity", 100000))
-        if qty < min_q or qty > max_q:
-            bot.send_message(message.chat.id, f"❌ الكمية يجب أن تكون بين {min_q} و {max_q}. أعد المحاولة من /start")
-            return
-        message.text = target_val
-        execute_mega_order(message, srv, param_key, qty)
-    except ValueError:
