@@ -1,240 +1,618 @@
-import os, sys, json, time, threading, requests, telebot
-from telebot import types
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import os
+import re
+import math
+import sqlite3
+import base64
+import logging
+import uuid
+from decimal import Decimal, ROUND_HALF_UP
+from datetime import datetime, timezone
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"OK")
-    def log_message(self, format, *args):
-        pass
+import requests
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler, MessageHandler,
+    ContextTypes, filters
+)
 
-def run_web():
-    port = int(os.environ.get("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
+# ===================== إعدادات التشغيل =====================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+MEGA_USERNAME = os.getenv("MEGA_USERNAME", "").strip()
+MEGA_API_KEY = os.getenv("MEGA_API_KEY", "").strip()
+ADMIN_IDS = {
+    int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+MEGA_API_URL = "https://megatec-center.com/api/rest.php"
+DEFAULT_MARKUP = Decimal(os.getenv("DEFAULT_MARKUP", "6"))  # نسبة الربح %
+CURRENCY = "$"
+DB_PATH = os.getenv("DB_PATH", "ben_fadl.sqlite3")
 
-threading.Thread(target=run_web, daemon=True).start()
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=logging.INFO
+)
+log = logging.getLogger("ben-fadl")
 
-BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip()
-MEGA_USERNAME = os.environ.get('MEGA_USERNAME', '').strip()
-MEGA_API_KEY = os.environ.get('MEGA_API_KEY', '').strip()
-ADMIN_USERNAME = os.environ.get('ADMIN_USERNAME', '').replace('@', '').strip()
-try:
-    ADMIN_ID = int(os.environ.get('ADMIN_ID', '0').strip())
-except Exception:
-    ADMIN_ID = 0
 
-API_URL = "https://megatec-center.com"
-DB_FILE = "users_db.json"
-PROFIT = 1.06
+def money(value):
+    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-bot = telebot.TeleBot(BOT_TOKEN)
-sections_data = []
-services_lookup = {}
 
-def calc_price(cost):
-    return round(float(cost) * PROFIT, 2)
+def db():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    return con
 
-def load_db():
-    if os.path.exists(DB_FILE):
-        try:
-            with open(DB_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"next_acc": 1001, "users": {}, "acc_to_tg": {}}
 
-def save_db(data):
-    try:
-        with open(DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except Exception:
-        pass
+def init_db():
+    with db() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            tg_id INTEGER PRIMARY KEY,
+            username TEXT,
+            full_name TEXT,
+            balance TEXT NOT NULL DEFAULT '0.00',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER NOT NULL,
+            reference TEXT NOT NULL UNIQUE,
+            mega_order_id TEXT,
+            service_id TEXT NOT NULL,
+            service_name TEXT NOT NULL,
+            fields_json TEXT NOT NULL,
+            cost TEXT NOT NULL,
+            sell_price TEXT NOT NULL,
+            profit TEXT NOT NULL,
+            progress INTEGER NOT NULL DEFAULT 1,
+            result TEXT,
+            refunded INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(tg_id) REFERENCES users(tg_id)
+        );
+        """)
+        con.execute(
+            "INSERT OR IGNORE INTO settings(key,value) VALUES('markup',?)",
+            (str(DEFAULT_MARKUP),)
+        )
 
-db = load_db()
+
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+
+def ensure_user(tg_user):
+    with db() as con:
+        con.execute("""
+        INSERT INTO users(tg_id, username, full_name, created_at)
+        VALUES(?,?,?,?)
+        ON CONFLICT(tg_id) DO UPDATE SET username=excluded.username,
+        full_name=excluded.full_name
+        """, (
+            tg_user.id, tg_user.username or "",
+            tg_user.full_name or "",
+            datetime.now(timezone.utc).isoformat()
+        ))
+
 
 def get_user(tg_id):
-    s_id = str(tg_id)
-    if s_id not in db["users"]:
-        acc = str(db["next_acc"])
-        db["next_acc"] += 1
-        db["users"][s_id] = {"acc_num": acc, "balance": 0.0}
-        db["acc_to_tg"][acc] = s_id
-        save_db(db)
-    return db["users"][s_id]
+    with db() as con:
+        return con.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
 
-def add_bal(tg_id, delta):
-    u = get_user(tg_id)
-    u["balance"] = round(u["balance"] + delta, 2)
-    save_db(db)
-    return u["balance"]
 
-def fetch_services():
-    global sections_data, services_lookup
+def get_markup():
+    with db() as con:
+        row = con.execute("SELECT value FROM settings WHERE key='markup'").fetchone()
+    return Decimal(row["value"]) if row else DEFAULT_MARKUP
+
+
+def set_markup(value):
+    with db() as con:
+        con.execute(
+            "INSERT INTO settings(key,value) VALUES('markup',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(value),)
+        )
+
+
+class MegaRejected(Exception):
+    """رد رفض صريح من مزود الخدمة."""
+
+
+def mega_request(data):
+    """Mega Center API: POST form-data + HTTP Basic username/ApiKey."""
+    if not MEGA_USERNAME or not MEGA_API_KEY:
+        raise RuntimeError("لم يتم ضبط MEGA_USERNAME و MEGA_API_KEY في متغيرات البيئة.")
+    token = base64.b64encode(
+        f"{MEGA_USERNAME}:{MEGA_API_KEY}".encode("utf-8")
+    ).decode("ascii")
+    headers = {"Authorization": f"Basic {token}"}
+    response = requests.post(
+        MEGA_API_URL, headers=headers, data=data, timeout=45
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise RuntimeError("رد غير مفهوم من خادم Mega Center.")
+    return payload
+
+
+def get_services():
+    payload = mega_request({"request": "servicelist"})
+    if not payload.get("status"):
+        raise RuntimeError(payload.get("message", "تعذر جلب الخدمات"))
+    return payload.get("ServiceList", [])
+
+
+def get_mega_balance():
+    payload = mega_request({"request": "balance"})
+    if not payload.get("status"):
+        raise RuntimeError(payload.get("message", "تعذر جلب الرصيد"))
+    return payload.get("balance", "غير معروف")
+
+
+def user_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎮 شحن الألعاب والتطبيقات", callback_data="services")],
+        [InlineKeyboardButton("💰 محفظتي", callback_data="wallet"),
+         InlineKeyboardButton("📋 طلباتي", callback_data="myorders")],
+        [InlineKeyboardButton("ℹ️ طريقة إضافة الرصيد", callback_data="howtopup")]
+    ])
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ensure_user(update.effective_user)
+    user = get_user(update.effective_user.id)
+    await update.message.reply_text(
+        f"أهلاً بك في ♕ بن فضل لشحن الألعاب ♕\n\n"
+        f"رقم حسابك: {user['tg_id']}\n"
+        f"رصيدك: {CURRENCY}{user['balance']}\n\n"
+        "اختر من القائمة:",
+        reply_markup=user_keyboard()
+    )
+
+
+async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"Telegram ID الخاص بك: {update.effective_user.id}\n"
+        f"Username: @{update.effective_user.username or 'غير محدد'}"
+    )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "الأوامر:\n/start - القائمة الرئيسية\n/whoami - معرفة رقم Telegram ID\n"
+        "/admin - لوحة المدير (للمدير فقط)"
+    )
+
+
+async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+    ensure_user(q.from_user)
+
+    if q.data == "home":
+        user = get_user(uid)
+        await q.edit_message_text(
+            f"♕ بن فضل لشحن الألعاب ♕\nرصيدك: {CURRENCY}{user['balance']}",
+            reply_markup=user_keyboard()
+        )
+    elif q.data == "wallet":
+        user = get_user(uid)
+        await q.edit_message_text(
+            f"💰 محفظتك\nرقم الحساب: {uid}\nالرصيد: {CURRENCY}{user['balance']}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("طريقة إضافة الرصيد", callback_data="howtopup")],
+                [InlineKeyboardButton("رجوع", callback_data="home")]
+            ])
+        )
+    elif q.data == "howtopup":
+        await q.edit_message_text(
+            "لإضافة رصيد، تواصل مع المدير @AaMohammedFadel وأرسل رقم حسابك "
+            f"({uid}) والمبلغ. سيضيف المدير الرصيد بعد التحقق من استلامه.\n"
+            "لا ترسل كلمة مرورك أو بيانات بطاقتك لأي شخص.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("رجوع", callback_data="home")]
+            ])
+        )
+    elif q.data == "services":
+        await show_services(q, context)
+    elif q.data.startswith("svc:"):
+        service_id = q.data.split(":", 1)[1]
+        await begin_service(q, context, service_id)
+    elif q.data == "myorders":
+        await show_orders(q)
+    elif q.data.startswith("check:"):
+        await check_order(q, q.data.split(":", 1)[1])
+    elif q.data == "admin":
+        if not is_admin(uid):
+            await q.edit_message_text("غير مصرح لك.")
+            return
+        await q.edit_message_text(
+            "لوحة المدير:\n/addbalance USER_ID AMOUNT\n/setmarkup PERCENT\n"
+            "/stats\n/users\n/orders\n/megabalance",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("رجوع", callback_data="home")]
+            ])
+        )
+
+
+async def show_services(q, context):
     try:
-        res = requests.post(API_URL, auth=(MEGA_USERNAME, MEGA_API_KEY), data={"request": "servicesListWithSection"}, timeout=25)
-        if res.status_code == 200:
-            js = res.json()
-            if js.get("status") is True:
-                secs, lookup = [], {}
-                for sec in js.get("result", []):
-                    avail = [s for s in sec.get("services", []) if s.get("available") is True]
-                    if avail:
-                        secs.append({"name": sec.get("section_name", "قسم"), "services": avail})
-                        for s in avail:
-                            lookup[str(s.get("id"))] = s
-                sections_data, services_lookup = secs, lookup
-                print(f"Loaded {len(sections_data)} sections", flush=True)
-                return True
-    except Exception as e:
-        print(f"Fetch error: {e}", flush=True)
-    return False
-
-threading.Thread(target=fetch_services, daemon=True).start()
-
-def main_markup(page=0):
-    m = types.InlineKeyboardMarkup(row_width=1)
-    if not sections_data:
-        fetch_services()
-    start, end = page * 10, (page + 1) * 10
-    for idx, sec in enumerate(sections_data[start:end], start=start):
-        m.add(types.InlineKeyboardButton(f"📂 {sec['name'][:38]}", callback_data=f"sec_{idx}_0"))
-    nav = []
-    if page > 0:
-        nav.append(types.InlineKeyboardButton("⬅️ السابق", callback_data=f"spage_{page-1}"))
-    if end < len(sections_data):
-        nav.append(types.InlineKeyboardButton("التالي ➡️", callback_data=f"spage_{page+1}"))
-    if nav:
-        m.row(*nav)
-    m.add(types.InlineKeyboardButton("💳 تغذية الرصيد (التواصل مع الإدارة)", callback_data="topup"))
-    return m
-
-@bot.message_handler(commands=['start'])
-def cmd_start(msg):
-    u = get_user(msg.from_user.id)
-    txt = f"أهلاً بك في بوت **♕شحن العاب♛** 🎮✨\n\n🏦 رقم حسابك الخاص: `{u['acc_num']}`\n💰 رصيدك الحالي: **{u['balance']}$**\n\nاختر اللعبة أو التطبيق:"
-    bot.send_message(msg.chat.id, txt, parse_mode="Markdown", reply_markup=main_markup(0))
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("spage_"))
-def cb_spage(c):
-    p = int(c.data.split("_"))
-    bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=main_markup(p))
-
-@bot.message_handler(commands=['update'])
-def cmd_update(msg):
-    if msg.from_user.id != ADMIN_ID:
+        services = get_services()
+    except Exception as exc:
+        log.exception("service list error")
+        await q.edit_message_text(f"تعذر تحميل الخدمات حالياً: {exc}")
         return
-    m = bot.reply_to(msg, "⏳ جاري التحديث...")
-    if fetch_services():
-        bot.edit_message_text(f"✅ تم التحديث! الأقسام: {len(sections_data)} | الخدمات: {len(services_lookup)}", msg.chat.id, m.message_id)
-    else:
-        bot.edit_message_text("❌ فشل التحديث (تأكد من إضافة IP السيرفر في ميجا سنتر).", msg.chat.id, m.message_id)
+    context.application.bot_data["services_cache"] = services
+    buttons = []
+    for s in services[:80]:
+        sid = str(s.get("ServiceApiID", ""))
+        name = str(s.get("ServiceName", "خدمة"))
+        price = money(s.get("Price", 0))
+        sell = money(price * (Decimal("1") + get_markup() / Decimal("100")))
+        buttons.append([InlineKeyboardButton(
+            f"{name[:42]} — ${sell}", callback_data=f"svc:{sid}"
+        )])
+    buttons.append([InlineKeyboardButton("رجوع", callback_data="home")])
+    await q.edit_message_text(
+        "اختر الخدمة المطلوبة. السعر المعروض يشمل نسبة الربح الحالية:",
+        reply_markup=InlineKeyboardMarkup(buttons)
+    )
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("sec_"))
-def cb_sec(c):
-    parts = c.data.split("_")
-    s_idx, p = int(parts), int(parts)
-    if s_idx >= len(sections_data):
+
+async def begin_service(q, context, service_id):
+    services = context.application.bot_data.get("services_cache")
+    if not services:
+        services = get_services()
+        context.application.bot_data["services_cache"] = services
+    service = next(
+        (x for x in services if str(x.get("ServiceApiID")) == service_id), None
+    )
+    if not service:
+        await q.edit_message_text("الخدمة غير موجودة. ارجع وحمّل القائمة من جديد.")
         return
-    sec = sections_data[s_idx]
-    srvs = sec["services"]
-    start, end = p * 10, (p + 1) * 10
-    m = types.InlineKeyboardMarkup(row_width=1)
-    for s in srvs[start:end]:
-        price = calc_price(s.get("price", 0))
-        m.add(types.InlineKeyboardButton(f"{str(s.get('name',''))[:34]} — {price}$", callback_data=f"srv_{s.get('id')}"))
-    nav = []
-    if p > 0:
-        nav.append(types.InlineKeyboardButton("⬅️ السابق", callback_data=f"sec_{s_idx}_{p-1}"))
-    if end < len(srvs):
-        nav.append(types.InlineKeyboardButton("التالي ➡️", callback_data=f"sec_{s_idx}_{p+1}"))
-    if nav:
-        m.row(*nav)
-    m.add(types.InlineKeyboardButton("🔙 رجوع للأقسام", callback_data="back"))
-    bot.edit_message_text(f"📂 قسم: **{sec['name']}**", c.message.chat.id, c.message.message_id, parse_mode="Markdown", reply_markup=m)
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("srv_"))
-def cb_srv(c):
-    sid = c.data.split("_")
-    srv = services_lookup.get(sid)
-    if not srv:
+    requires = service.get("Requires") or []
+    required = [r for r in requires if r.get("required")]
+    if not required:
+        await q.edit_message_text(
+            "هذه الخدمة لا تعرض حقولاً مطلوبة في قائمة API. "
+            "يرجى مراجعة مزود الخدمة قبل تفعيلها."
+        )
         return
-    price = calc_price(srv.get("price", 0))
-    has_q = srv.get("has_quantity", False)
-    if not has_q and get_user(c.from_user.id)["balance"] < price:
-        bot.answer_callback_query(c.id, "❌ رصيدك غير كافٍ!", show_alert=True)
+    context.user_data["purchase"] = {
+        "service_id": service_id,
+        "service_name": service.get("ServiceName", "خدمة"),
+        "base_price": str(service.get("Price", "0")),
+        "required": required,
+        "index": 0,
+        "values": {}
+    }
+    field = required[0]["fieldname"]
+    await q.edit_message_text(
+        f"الخدمة: {service.get('ServiceName')}\n"
+        f"أرسل قيمة الحقل المطلوب: {field}"
+    )
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    ensure_user(update.effective_user)
+    purchase = context.user_data.get("purchase")
+    if not purchase:
+        await update.message.reply_text("استخدم /start لعرض القائمة.")
         return
-    params = srv.get("params", ["player_id"])
-    pkey = params if params else "player_id"
-    labels = {"player_id": "رقم المعرّف (Player ID)", "link": "الرابط (Link)", "username": "اسم المستخدم", "phone": "رقم الهاتف"}
-    lbl = labels.get(pkey, pkey)
-    msg = bot.send_message(c.message.chat.id, f"📝 **{srv.get('name')}**\n💵 السعر: `{price}$`\n\nأرسل الآن **{lbl}**:", parse_mode="Markdown")
-    if has_q:
-        bot.register_next_step_handler(msg, step_qty, srv, pkey)
-    else:
-        bot.register_next_step_handler(msg, run_order, srv, pkey, 1)
 
-def step_qty(msg, srv, pkey):
-    target = msg.text.strip()
-    m = bot.send_message(msg.chat.id, f"🔢 أرسل الكمية ({srv.get('min_quantity',1)} - {srv.get('max_quantity',10000)}):")
-    bot.register_next_step_handler(m, check_qty, srv, pkey, target)
+    value = update.message.text.strip()
+    if not value or len(value) > 200:
+        await update.message.reply_text("البيانات غير صالحة. أرسل قيمة صحيحة.")
+        return
 
-def check_qty(msg, srv, pkey, target):
+    field = purchase["required"][purchase["index"]]["fieldname"]
+    purchase["values"][field] = value
+    purchase["index"] += 1
+
+    if purchase["index"] < len(purchase["required"]):
+        next_field = purchase["required"][purchase["index"]]["fieldname"]
+        await update.message.reply_text(f"أرسل قيمة الحقل التالي: {next_field}")
+        return
+
+    cost = money(purchase["base_price"])
+    sell = money(cost * (Decimal("1") + get_markup() / Decimal("100")))
+    profit = money(sell - cost)
+    user = get_user(uid)
+    balance = money(user["balance"])
+    if balance < sell:
+        context.user_data.pop("purchase", None)
+        await update.message.reply_text(
+            f"رصيدك غير كافٍ.\nالسعر: ${sell}\nرصيدك: ${balance}\n"
+            "تواصل مع المدير لإضافة رصيد."
+        )
+        return
+
+    reference = f"BF{uid}{uuid.uuid4().hex[:12]}"
+    # خصم المبلغ محلياً قبل إرسال الطلب لمنع تكرار الإنفاق، ويعاد عند الرفض.
+    with db() as con:
+        row = con.execute("SELECT balance FROM users WHERE tg_id=?", (uid,)).fetchone()
+        current = money(row["balance"])
+        if current < sell:
+            await update.message.reply_text("رصيدك لم يعد كافياً. أعد المحاولة.")
+            context.user_data.pop("purchase", None)
+            return
+        con.execute("UPDATE users SET balance=? WHERE tg_id=?", (str(money(current-sell)), uid))
+        con.execute("""
+        INSERT INTO orders(tg_id,reference,service_id,service_name,fields_json,
+        cost,sell_price,profit,progress,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?)
+        """, (
+            uid, reference, purchase["service_id"], purchase["service_name"],
+            __import__("json").dumps(purchase["values"], ensure_ascii=False),
+            str(cost), str(sell), str(profit), 1,
+            datetime.now(timezone.utc).isoformat()
+        ))
+
     try:
-        q = int(msg.text.strip())
-        msg.text = target
-        run_order(msg, srv, pkey, q)
+        data = {
+            "request": "neworder",
+            "service": purchase["service_id"],
+            "reference": reference,
+            **purchase["values"]
+        }
+        result = mega_request(data)
+        if not result.get("status"):
+            raise MegaRejected(result.get("message", "رفض مزود الخدمة"))
+        mega_order_id = str(result.get("orderid", ""))
+        actual_cost = money(result.get("price", cost))
+        # إذا اختلفت التكلفة الفعلية، لا نكمل البيع بسعر غير متفق عليه: نوقف للمراجعة.
+        with db() as con:
+            con.execute(
+                "UPDATE orders SET mega_order_id=?, cost=? WHERE reference=?",
+                (mega_order_id, str(actual_cost), reference)
+            )
+        context.user_data.pop("purchase", None)
+        await update.message.reply_text(
+            "✅ تم استلام طلب الشحن من مزود الخدمة.\n"
+            f"رقم طلبك: {reference}\nرقم المزود: {mega_order_id or 'قيد التأكيد'}\n"
+            f"المبلغ المحجوز: ${sell}\n"
+            "يمكنك متابعة الطلب من زر «طلباتي»."
+        )
+    except MegaRejected as exc:
+        # رفض صريح من المزود: إعادة المبلغ للعميل.
+        log.warning("order rejected: %s", exc)
+        with db() as con:
+            row = con.execute(
+                "SELECT balance FROM users WHERE tg_id=?", (uid,)
+            ).fetchone()
+            new_balance = money(row["balance"]) + sell
+            con.execute("UPDATE users SET balance=? WHERE tg_id=?", (str(new_balance), uid))
+            con.execute(
+                "UPDATE orders SET progress=5, refunded=1, result=? WHERE reference=?",
+                (str(exc)[:500], reference)
+            )
+        context.user_data.pop("purchase", None)
+        await update.message.reply_text(
+            "❌ رفض مزود الخدمة الطلب، وتم إعادة المبلغ إلى محفظتك.\\n"
+            f"السبب: {str(exc)[:250]}"
+        )
+    except Exception as exc:
+        # قد يكون المزود استلم الطلب رغم انقطاع الاتصال؛ لا نعيد المبلغ تلقائياً.
+        log.exception("ambiguous new order result")
+        context.user_data.pop("purchase", None)
+        await update.message.reply_text(
+            "⚠️ تعذر تأكيد نتيجة الطلب بسبب مشكلة اتصال. لم نعد المبلغ تلقائياً "
+            "حتى لا يتكرر الشحن إذا كان المزود قد استلم الطلب.\\n"
+            f"رقم المرجع: {reference}\\n"
+            "يرجى فحص الطلب في لوحة Mega Center أو التواصل مع الدعم قبل إعادة المحاولة."
+        )
+
+
+async def show_orders(q):
+    with db() as con:
+        rows = con.execute(
+            "SELECT * FROM orders WHERE tg_id=? ORDER BY id DESC LIMIT 10",
+            (q.from_user.id,)
+        ).fetchall()
+    if not rows:
+        await q.edit_message_text(
+            "لا توجد طلبات حتى الآن.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="home")]])
+        )
+        return
+    buttons = []
+    lines = ["📋 آخر طلباتك:"]
+    for r in rows:
+        lines.append(
+            f"{r['reference']} | {r['service_name'][:24]} | "
+            f"${r['sell_price']} | الحالة: {r['progress']}"
+        )
+        buttons.append([InlineKeyboardButton(
+            f"فحص {r['reference']}", callback_data=f"check:{r['reference']}"
+        )])
+    buttons.append([InlineKeyboardButton("رجوع", callback_data="home")])
+    await q.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def check_order(q, reference):
+    with db() as con:
+        order = con.execute(
+            "SELECT * FROM orders WHERE reference=? AND tg_id=?",
+            (reference, q.from_user.id)
+        ).fetchone()
+    if not order:
+        await q.edit_message_text("الطلب غير موجود.")
+        return
+    try:
+        result = mega_request({"request": "orderstatusReference", "id": reference})
+        if not result.get("status"):
+            raise RuntimeError(result.get("msg", "تعذر فحص الطلب"))
+        progress = int(result.get("progress", order["progress"]))
+        msg = str(result.get("msg", ""))
+        detail = str(result.get("result") or "")
+        refund_text = ""
+        with db() as con:
+            con.execute(
+                "UPDATE orders SET progress=?, result=? WHERE reference=?",
+                (progress, detail[:1000], reference)
+            )
+            if progress == 5 and not order["refunded"]:
+                row = con.execute(
+                    "SELECT balance FROM users WHERE tg_id=?", (q.from_user.id,)
+                ).fetchone()
+                new_balance = money(row["balance"]) + money(order["sell_price"])
+                con.execute(
+                    "UPDATE users SET balance=? WHERE tg_id=?",
+                    (str(new_balance), q.from_user.id)
+                )
+                con.execute(
+                    "UPDATE orders SET refunded=1 WHERE reference=?", (reference,)
+                )
+                refund_text = f"\nتمت إعادة ${order['sell_price']} إلى محفظتك."
+        status_names = {1: "تم استلام الطلب", 2: "قيد التنفيذ", 4: "ناجح", 5: "فاشل / مسترد"}
+        await q.edit_message_text(
+            f"الطلب: {reference}\nالحالة: {status_names.get(progress, str(progress))}\n"
+            f"{msg}\n{detail[:500]}{refund_text}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("طلباتي", callback_data="myorders")],
+                [InlineKeyboardButton("الرئيسية", callback_data="home")]
+            ])
+        )
+    except Exception as exc:
+        await q.edit_message_text(
+            f"تعذر فحص الطلب حالياً: {str(exc)[:250]}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="myorders")]])
+        )
+
+
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("غير مصرح لك. اطلب من البوت /whoami لمعرفة رقمك.")
+        return
+    await update.message.reply_text(
+        "♕ لوحة تحكم بن فضل ♕\n\n"
+        "/addbalance USER_ID AMOUNT - إضافة رصيد\n"
+        "/setmarkup PERCENT - تغيير نسبة الربح\n"
+        "/stats - إحصائيات\n/users - آخر المستخدمين\n"
+        "/orders - آخر الطلبات\n/megabalance - رصيد حساب Mega Center"
+    )
+
+
+async def addbalance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        target = int(context.args[0])
+        amount = money(context.args[1])
+        if amount <= 0:
+            raise ValueError()
+        with db() as con:
+            row = con.execute("SELECT balance FROM users WHERE tg_id=?", (target,)).fetchone()
+            if not row:
+                await update.message.reply_text("المستخدم غير مسجل في البوت بعد.")
+                return
+            new_balance = money(row["balance"]) + amount
+            con.execute("UPDATE users SET balance=? WHERE tg_id=?", (str(new_balance), target))
+        await update.message.reply_text(f"تمت إضافة ${amount}. الرصيد الجديد: ${new_balance}")
+        try:
+            await context.bot.send_message(target, f"تمت إضافة ${amount} إلى محفظتك. رصيدك الآن ${new_balance}.")
+        except Exception:
+            pass
     except Exception:
-        bot.send_message(msg.chat.id, "❌ أدخل رقماً صحيحاً.")
+        await update.message.reply_text("الاستخدام: /addbalance USER_ID AMOUNT")
 
-def run_order(msg, srv, pkey, qty):
-    uid = msg.from_user.id
-    u = get_user(uid)
-    target = msg.text.strip()
-    cost = round(float(srv.get("price", 0)) * qty, 3) if srv.get("has_quantity") else round(float(srv.get("price", 0)), 3)
-    sell = calc_price(cost)
-    if u["balance"] < sell:
-        bot.send_message(msg.chat.id, "❌ رصيدك غير كافٍ!")
+
+async def setmarkup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
         return
-    add_bal(uid, -sell)
-    w = bot.send_message(msg.chat.id, "⏳ جاري تنفيذ الطلب...")
-    ref = f"ACC{u['acc_num']}_{int(time.time())}"
-    payload = {"request": "neworder", "service": str(srv.get("id")), "reference": ref, "sender_price": str(cost), pkey: target}
-    if srv.get("has_quantity"):
-        payload["quantity"] = str(qty)
     try:
-        res = requests.post(API_URL, auth=(MEGA_USERNAME, MEGA_API_KEY), data=payload, timeout=20).json()
-        if res.get("status") is True:
-            oid = res.get("result", {}).get("order_id")
-            bot.edit_message_text(f"✅ **تم إرسال الطلب (#{oid})**\n🎯 البيانات: `{target}`\n💵 المخصوم: `{sell}$`", msg.chat.id, w.message_id, parse_mode="Markdown")
-            if ADMIN_ID:
-                bot.send_message(ADMIN_ID, f"🔔 طلب جديد (#{oid}) من حساب `{u['acc_num']}` | الربح: `+{round(sell-cost,2)}$`", parse_mode="Markdown")
-        else:
-            add_bal(uid, sell)
-            bot.edit_message_text(f"❌ فشل: {res.get('msg','خطأ')}\nتم إرجاع الرصيد.", msg.chat.id, w.message_id)
+        value = Decimal(context.args[0])
+        if value < 0 or value > 100:
+            raise ValueError()
+        set_markup(value)
+        await update.message.reply_text(f"تم ضبط نسبة الربح إلى {value}%")
     except Exception:
-        bot.edit_message_text("⚠️ خطأ اتصال، راجع الإدارة.", msg.chat.id, w.message_id)
+        await update.message.reply_text("الاستخدام: /setmarkup 6")
 
-@bot.callback_query_handler(func=lambda c: c.data == "topup")
-def cb_topup(c):
-    u = get_user(c.from_user.id)
-    m = types.InlineKeyboardMarkup()
-    if ADMIN_USERNAME:
-        m.add(types.InlineKeyboardButton("💬 تواصل مع الإدارة", url=f"https://t.me{ADMIN_USERNAME}"))
-    m.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="back"))
-    bot.edit_message_text(f"💳 **تغذية الرصيد**\nأرسل رقم حسابك للإدارة:\n🏦 رقم الحساب: `{u['acc_num']}`", c.message.chat.id, c.message.message_id, parse_mode="Markdown", reply_markup=m)
 
-@bot.callback_query_handler(func=lambda c: c.data == "back")
-def cb_back(c):
-    u = get_user(c.from_user.id)
-    txt = f"أهلاً بك في بوت **♕شحن العاب♛** 🎮✨\n\n🏦 رقم حسابك الخاص: `{u['acc_num']}`\n💰 رصيدك الحالي: **{u['balance']}$**\n\nاختر اللعبة أو التطبيق:"
-    bot.edit_message_text(txt, c.message.chat.id, c.message.message_id, parse_mode="Markdown", reply_markup=main_markup(0))
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    with db() as con:
+        users = con.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+        orders = con.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"]
+        profit = con.execute("SELECT COALESCE(SUM(CAST(profit AS REAL)),0) p FROM orders WHERE progress=4").fetchone()["p"]
+        wallet = con.execute("SELECT COALESCE(SUM(CAST(balance AS REAL)),0) b FROM users").fetchone()["b"]
+    await update.message.reply_text(
+        f"المستخدمون: {users}\nالطلبات: {orders}\n"
+        f"أرباح الطلبات الناجحة المسجلة: ${money(profit)}\n"
+        f"إجمالي أرصدة المحافظ: ${money(wallet)}\nنسبة الربح: {get_markup()}%"
+    )
 
-@bot.message_handler(commands=['add'])
-def cmd_add(msg):
-    if msg.from_user.id != ADMIN_ID:
+
+async def users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    with db() as con:
+        rows = con.execute("SELECT tg_id,username,balance FROM users ORDER BY created_at DESC LIMIT 30").fetchall()
+    if not rows:
+        await update.message.reply_text("لا يوجد مستخدمون.")
+        return
+    await update.message.reply_text("\n".join(
+        f"{r['tg_id']} @{r['username']} — ${r['balance']}" for r in rows
+    ))
+
+
+async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    with db() as con:
+        rows = con.execute("SELECT reference,tg_id,service_name,sell_price,progress FROM orders ORDER BY id DESC LIMIT 20").fetchall()
+    if not rows:
+        await update.message.reply_text("لا توجد طلبات.")
+        return
+    await update.message.reply_text("\n".join(
+        f"{r['reference']} | {r['tg_id']} | {r['service_name'][:20]} | "
+        f"${r['sell_price']} | الحالة {r['progress']}" for r in rows
+    ))
+
+
+async def megabalance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
         return
     try:
-        _, acc, amt = msg.text.split()
-        amt = float(amt)
+        bal = get_mega_balance()
+        await update.message.reply_text(f"رصيد Mega Center: {bal}")
+    except Exception as exc:
+        await update.message.reply_text(f"تعذر جلب الرصيد: {exc}")
+
+
+def main():
+    if not BOT_TOKEN:
+        raise SystemExit("ضع BOT_TOKEN في متغيرات البيئة.")
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("whoami", whoami))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("addbalance", addbalance_cmd))
+    app.add_handler(CommandHandler("setmarkup", setmarkup_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("users", users_cmd))
+    app.add_handler(CommandHandler("orders", orders_cmd))
+    app.add_handler(CommandHandler("megabalance", megabalance_cmd))
+    app.add_handler(CallbackQueryHandler(callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    log.info("Ben Fadl bot is starting...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
