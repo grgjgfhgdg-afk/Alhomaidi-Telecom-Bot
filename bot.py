@@ -26,13 +26,14 @@ threading.Thread(target=start_web_server, daemon=True).start()
 # -----------------------------------------------------------
 
 # جلب البيانات السرية من إعدادات Render
-BOT_TOKEN = os.environ.get('BOT_TOKEN')
-MEGA_USERNAME = os.environ.get('MEGA_USERNAME')
-MEGA_API_KEY = os.environ.get('MEGA_API_KEY')
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip()
+MEGA_USERNAME = os.environ.get('MEGA_USERNAME', '').strip()
+MEGA_API_KEY = os.environ.get('MEGA_API_KEY', '').strip()
 ADMIN_ID = int(os.environ.get('ADMIN_ID', 0))
-ADMIN_USERNAME = os.environ.get('ADMIN_USERNAME', '').replace('@', '')
+ADMIN_USERNAME = os.environ.get('ADMIN_USERNAME', '').replace('@', '').strip()
 
-API_URL = "https://megacenter-c.com"
+# الرابط الرسمي الصحيح لمنصة ميجا سنتر
+API_URL = "https://megatec-center.com"
 DB_FILE = "users_db.json"
 
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -87,7 +88,7 @@ def update_balance(tg_id, amount_delta):
     save_db(db)
     return user["balance"]
 
-# --- جلب جميع الخدمات والأقسام من Mega Center ---
+# --- جلب جميع الخدمات والأقسام من ميجا سنتر ---
 def fetch_mega_services():
     global sections_data, services_lookup
     try:
@@ -111,12 +112,16 @@ def fetch_mega_services():
                         })
                         for s in avail_srvs:
                             services_lookup[str(s.get("id"))] = s
+                print(f"تم جلب {len(sections_data)} قسم بنجاح.")
                 return True
+            else:
+                print(f"رد المنصة عند جلب الخدمات: {res_json}")
     except Exception as e:
         print(f"خطأ في جلب الخدمات: {e}")
     return False
 
-fetch_mega_services()
+# جلب الخدمات في الخلفية لكي لا يؤخر إقلاع البوت
+threading.Thread(target=fetch_mega_services, daemon=True).start()
 
 def build_sections_markup(page=0):
     markup = types.InlineKeyboardMarkup(row_width=1)
@@ -166,7 +171,7 @@ def handle_secs_pagination(call):
 def update_services_cmd(message):
     if message.from_user.id != ADMIN_ID:
         return
-    msg = bot.reply_to(message, "⏳ جاري تحديث الأقسام والأسعار من Mega Center...")
+    msg = bot.reply_to(message, "⏳ جاري تحديث الأقسام والأسعار من ميجا سنتر...")
     if fetch_mega_services():
         bot.edit_message_text(
             f"✅ **تم التحديث بنجاح!**\n"
@@ -175,14 +180,14 @@ def update_services_cmd(message):
             message.chat.id, msg.message_id, parse_mode="Markdown"
         )
     else:
-        bot.edit_message_text("❌ فشل التحديث (تأكد من البيانات أو انتظر 10 دقائق بين كل تحديث).", message.chat.id, msg.message_id)
+        bot.edit_message_text("❌ فشل التحديث (تأكد من إضافة IP السيرفر في ميجا سنتر أو انتظر 10 دقائق).", message.chat.id, msg.message_id)
 
 # 3. عرض الباقات داخل القسم المختار
 @bot.callback_query_handler(func=lambda call: call.data.startswith("sec_"))
 def handle_section(call):
     parts = call.data.split("_")
-    sec_idx = int(parts[1])
-    srv_page = int(parts[2])
+    sec_idx = int(parts)
+    srv_page = int(parts)
     
     if sec_idx >= len(sections_data):
         bot.answer_callback_query(call.id, "⚠️ يرجى تحديث القائمة عبر /start", show_alert=True)
@@ -236,7 +241,7 @@ def handle_service_selection(call):
         return
 
     params_list = srv.get("params", ["player_id"])
-    param_key = params_list[0] if params_list else "player_id"
+    param_key = params_list if params_list else "player_id"
     
     param_labels = {
         "player_id": "رقم المعرّف (Player ID)",
@@ -264,12 +269,3 @@ def handle_service_selection(call):
 def ask_quantity(message, srv, param_key):
     target_val = message.text.strip()
     min_q = srv.get("min_quantity", 1)
-    max_q = srv.get("max_quantity", 10000)
-    sell_unit = calc_sell_price(float(srv.get("price", 0)))
-
-    msg = bot.send_message(
-        message.chat.id,
-        f"🔢 أرسل **الكمية المطلوبة** (الحد الأدنى: `{min_q}` - الحد الأقصى: `{max_q}`):\n"
-        f"💡 السعر: `{sell_unit}$` للوحدة.",
-        parse_mode="Markdown"
-    )
