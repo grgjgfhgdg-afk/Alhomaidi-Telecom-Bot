@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import time
 import threading
@@ -6,6 +7,12 @@ import requests
 import telebot
 from telebot import types
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+# طباعة السجلات فوراً في Render
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 # --- خادم ويب مصغر لإبقاء الخدمة المجانية في Render نشطة ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -20,19 +27,28 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
 def start_web_server():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    print(f"Web server started on port {port}")
     server.serve_forever()
 
 threading.Thread(target=start_web_server, daemon=True).start()
 # -----------------------------------------------------------
 
-# جلب البيانات السرية من إعدادات Render
+# جلب البيانات السرية بأمان تام
 BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip()
 MEGA_USERNAME = os.environ.get('MEGA_USERNAME', '').strip()
 MEGA_API_KEY = os.environ.get('MEGA_API_KEY', '').strip()
-ADMIN_ID = int(os.environ.get('ADMIN_ID', 0))
 ADMIN_USERNAME = os.environ.get('ADMIN_USERNAME', '').replace('@', '').strip()
 
-# الرابط الرسمي الصحيح لمنصة ميجا سنتر
+try:
+    ADMIN_ID = int(os.environ.get('ADMIN_ID', '0').strip())
+except ValueError:
+    ADMIN_ID = 0
+
+if not BOT_TOKEN:
+    print("ERROR: BOT_TOKEN is missing in Environment Variables!")
+    time.sleep(60)
+    sys.exit(1)
+
 API_URL = "https://megatec-center.com"
 DB_FILE = "users_db.json"
 
@@ -120,7 +136,6 @@ def fetch_mega_services():
         print(f"خطأ في جلب الخدمات: {e}")
     return False
 
-# جلب الخدمات في الخلفية لكي لا يؤخر إقلاع البوت
 threading.Thread(target=fetch_mega_services, daemon=True).start()
 
 def build_sections_markup(page=0):
@@ -186,8 +201,8 @@ def update_services_cmd(message):
 @bot.callback_query_handler(func=lambda call: call.data.startswith("sec_"))
 def handle_section(call):
     parts = call.data.split("_")
-    sec_idx = int(parts)
-    srv_page = int(parts)
+    sec_idx = int(parts[1])
+    srv_page = int(parts[2])
     
     if sec_idx >= len(sections_data):
         bot.answer_callback_query(call.id, "⚠️ يرجى تحديث القائمة عبر /start", show_alert=True)
@@ -241,7 +256,7 @@ def handle_service_selection(call):
         return
 
     params_list = srv.get("params", ["player_id"])
-    param_key = params_list if params_list else "player_id"
+    param_key = params_list[0] if params_list else "player_id"
     
     param_labels = {
         "player_id": "رقم المعرّف (Player ID)",
@@ -262,10 +277,3 @@ def handle_service_selection(call):
     
     if has_qty:
         bot.register_next_step_handler(msg, ask_quantity, srv, param_key)
-    else:
-        bot.register_next_step_handler(msg, execute_mega_order, srv, param_key, 1)
-
-# 5. طلب الكمية
-def ask_quantity(message, srv, param_key):
-    target_val = message.text.strip()
-    min_q = srv.get("min_quantity", 1)
