@@ -85,10 +85,10 @@ def fetch_services():
                         for s in avail:
                             lookup[str(s.get("id"))] = s
                 sections_data, services_lookup = secs, lookup
-                print(f"Loaded {len(sections_data)} sections")
+                print(f"Loaded {len(sections_data)} sections", flush=True)
                 return True
     except Exception as e:
-        print(f"Fetch error: {e}")
+        print(f"Fetch error: {e}", flush=True)
     return False
 
 threading.Thread(target=fetch_services, daemon=True).start()
@@ -133,8 +133,8 @@ def cmd_update(msg):
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("sec_"))
 def cb_sec(c):
-    _, s_idx, p = c.data.split("_")
-    s_idx, p = int(s_idx), int(p)
+    parts = c.data.split("_")
+    s_idx, p = int(parts), int(parts)
     if s_idx >= len(sections_data):
         return
     sec = sections_data[s_idx]
@@ -238,4 +238,3 @@ def cmd_add(msg):
     try:
         _, acc, amt = msg.text.split()
         amt = float(amt)
-        if acc not in db["acc_to_tg"]:
